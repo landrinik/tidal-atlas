@@ -1,0 +1,71 @@
+name: Publish guild build
+on:
+  push:
+    branches: [main]
+    paths:
+      - index.html
+      - .github/workflows/publish-guild.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: guild-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SITE: https://landrinik.github.io/tidal-atlas/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Package the same page for offline use
+        run: |
+          cp index.html Tidal-Atlas.html
+          zip -q -X Tidal-Atlas.zip Tidal-Atlas.html
+          unzip -p Tidal-Atlas.zip Tidal-Atlas.html | cmp - index.html
+
+      - name: Wait for Pages, then publish the ZIP
+        run: |
+          set -euo pipefail
+          head_sha() { gh api "repos/$GH_REPO/commits/main" --jq .sha; }
+          for attempt in {1..60}; do
+            if [[ "$(head_sha)" != "$GITHUB_SHA" ]]; then
+              echo "A newer build is on main. Its workflow will publish the ZIP."
+              exit 0
+            fi
+            if curl -fsSL --max-time 20 "${SITE}?build=${GITHUB_SHA}&check=$attempt" -o live.html && cmp -s index.html live.html; then
+              break
+            fi
+            sleep 8
+          done
+          cmp index.html live.html
+          tag="guild-${GITHUB_SHA:0:12}"
+          if [[ "$(head_sha)" != "$GITHUB_SHA" ]]; then exit 0; fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" == true ]]; then
+              gh release upload "$tag" Tidal-Atlas.zip --clobber
+              gh release edit "$tag" --draft=false --latest
+            fi
+          else
+            gh release create "$tag" Tidal-Atlas.zip --target "$GITHUB_SHA" --latest \
+              --title "Tidal Atlas · $(date -u +%F) · build $GITHUB_RUN_NUMBER" \
+              --notes "Open the [guild planner]($SITE), or extract Tidal-Atlas.zip and open Tidal-Atlas.html in Chrome."
+          fi
+          for attempt in {1..12}; do
+            if curl -fsSL --max-time 30 "https://github.com/$GH_REPO/releases/latest/download/Tidal-Atlas.zip?check=$GITHUB_RUN_ID-$attempt" -o downloaded.zip &&
+               unzip -p downloaded.zip Tidal-Atlas.html | cmp -s - index.html; then
+              echo "The public page and latest offline download match."
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::The latest public ZIP could not be verified against this build."
+          exit 1
